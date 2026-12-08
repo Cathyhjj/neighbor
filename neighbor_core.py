@@ -302,8 +302,13 @@ class ClusterNeighbor:
         cell = self.atoms.cell
         heights = 1.0 / np.linalg.norm(cell.reciprocal(), axis=1)
         frac = cell.scaled_positions(np.reshape(center, (1, 3)))[0]
-        low = np.minimum(np.floor(frac - radius / heights).astype(int) - 1, 0)
-        high = np.maximum(np.ceil(frac + radius / heights).astype(int) + 1, reps)
+        # Copy n holds the basis atoms at n + their own fractional coordinates,
+        # which need not lie in [0, 1) when the structure sits away from the
+        # origin, so bound n by the basis extent rather than by the centre alone.
+        basis = cell.scaled_positions(self.atoms.positions)
+        reach = radius / heights
+        low = np.minimum(np.floor(frac - reach - basis.max(axis=0)).astype(int) - 1, 0)
+        high = np.maximum(np.ceil(frac + reach - basis.min(axis=0)).astype(int) + 1, reps)
         block = self.atoms.repeat(high - low)
         block.positions += low @ np.asarray(cell)
         # Atoms.repeat tiles the cell in C order, len(self.atoms) atoms per copy.
