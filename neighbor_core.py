@@ -276,6 +276,7 @@ class ClusterNeighbor:
         radius = target_diameter / 2.0
         mask = distances <= radius
         expanded_cluster = expanded_atoms[mask]
+        expanded_cluster += self._sites_outside_block(reps, center_of_mass_expanded, radius)
         expanded_cluster.set_pbc(False)
 
         # Sort the atoms by atomic number
@@ -289,6 +290,28 @@ class ClusterNeighbor:
 
         return expanded_cluster
 
+
+    def _sites_outside_block(self, reps, center, radius):
+        """Lattice sites within ``radius`` of ``center`` but outside the repeated block.
+
+        The centre of mass is not at the middle of the ``reps`` block, and an
+        oblique (e.g. hexagonal) cell is thinner than its edge lengths, so the
+        sphere can reach past the block and come out clipped. Pad the block on
+        every side, keeping the original block's own atoms where they were.
+        """
+        cell = self.atoms.cell
+        heights = 1.0 / np.linalg.norm(cell.reciprocal(), axis=1)
+        frac = cell.scaled_positions(np.reshape(center, (1, 3)))[0]
+        low = np.minimum(np.floor(frac - radius / heights).astype(int) - 1, 0)
+        high = np.maximum(np.ceil(frac + radius / heights).astype(int) + 1, reps)
+        block = self.atoms.repeat(high - low)
+        block.positions += low @ np.asarray(cell)
+        # Atoms.repeat tiles the cell in C order, len(self.atoms) atoms per copy.
+        offsets = np.repeat(np.array(list(np.ndindex(*(high - low)))) + low,
+                            len(self.atoms), axis=0)
+        outside = np.any((offsets < 0) | (offsets >= reps), axis=1)
+        near = np.linalg.norm(block.positions - center, axis=1) <= radius
+        return block[outside & near]
 
     def view_xyz(self, style_all=None, highlight_atom1="O", highlight_atom2="Pb", label=False, show_symbol=False):
         """Visualize the atomic cluster using py3Dmol.
