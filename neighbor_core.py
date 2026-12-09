@@ -4,12 +4,12 @@ import plotly.graph_objects as go
 from ase.io import read
 from ase.io import write
 import os
+from scipy.spatial import ConvexHull, QhullError
 from scipy.spatial.distance import pdist
 from ase.neighborlist import natural_cutoffs
 from ase.data import atomic_numbers
 from scipy.optimize import curve_fit
 from collections import defaultdict
-from ase.geometry import cell_to_cellpar
 import pandas as pd
 from itertools import product
 from collections.abc import Mapping
@@ -246,7 +246,12 @@ class ClusterNeighbor:
 
 
     def expand_to_sphere(self, target_diameter=50, self_apply=False):
-        """Expand the CIF structure to cover a desired diameter and cut a spherical cluster around the center of mass.
+        """Cut a complete sphere of the given diameter out of the periodic crystal.
+
+        The sphere is centred on the centre of mass of the smallest block of
+        unit cells whose edge lengths cover the diameter. Every periodic image
+        that can reach the sphere is generated, so the cut is complete for any
+        cell shape, not only for orthogonal cells.
 
         Args:
             target_diameter (float): The desired size of the cluster in Ångströms.
@@ -257,29 +262,36 @@ class ClusterNeighbor:
         """
         self._sync_atoms()
         _, target_diameter = self._validate_cn_parameters(0., target_diameter)
-        # Estimate the repetitions needed to ensure the desired diameter
-        cell_lengths = self.atoms.cell.lengths()
-        if np.any(cell_lengths <= 0):
-            raise ValueError("Expanding a crystal requires three nonzero cell vectors")
-        reps = np.ceil(target_diameter / np.array(cell_lengths)).astype(int)
-
-        # Expand the unit cell using atoms.repeat to cover the desired diameter
-        expanded_atoms = self.atoms.repeat(reps)
-
-        # Recalculate the center of mass for the expanded structure
-        center_of_mass_expanded = expanded_atoms.get_center_of_mass()
-
-        # Calculate the distance of each atom from the center of mass
-        distances = np.linalg.norm(expanded_atoms.positions - center_of_mass_expanded, axis=1)
-
-        # Select atoms within the desired spherical diameter
+        cell = np.asarray(self.atoms.cell.array, dtype=float)
+        cell_lengths = np.linalg.norm(cell, axis=1)
+        if (not np.isfinite(cell).all() or np.any(cell_lengths <= 0)
+                or np.linalg.matrix_rank(cell) != 3):
+            raise ValueError("Expanding a crystal requires three independent, nonzero cell vectors")
+        if len(self.atoms) == 0:
+            raise ValueError("Expanding a crystal requires at least one atom")
         radius = target_diameter / 2.0
-        mask = distances <= radius
-        expanded_cluster = expanded_atoms[mask]
+        reps = np.ceil(target_diameter / cell_lengths).astype(int)
+        center = self.atoms.repeat(reps).get_center_of_mass()
+
+        # Cell images are needed wherever an atom can fall inside the sphere.
+        # The sphere spans radius / height cells along each axis, where height
+        # is the perpendicular cell thickness (shorter than the edge length in
+        # a non-orthogonal cell).
+        inverse = np.linalg.inv(cell)
+        reach = radius * np.linalg.norm(inverse, axis=0)
+        scaled = self.atoms.positions @ inverse
+        scaled_center = center @ inverse
+        first = np.floor(scaled_center - reach - scaled.max(axis=0) - 1e-9).astype(int)
+        last = np.ceil(scaled_center + reach - scaled.min(axis=0) + 1e-9).astype(int)
+        expanded_atoms = self.atoms.repeat(last - first + 1)
+        expanded_atoms.positions += first @ cell
+
+        distances = np.linalg.norm(expanded_atoms.positions - center, axis=1)
+        expanded_cluster = expanded_atoms[distances <= radius]
         expanded_cluster.set_pbc(False)
 
         # Sort the atoms by atomic number
-        sorted_indices = np.argsort(expanded_cluster.get_atomic_numbers())
+        sorted_indices = np.argsort(expanded_cluster.get_atomic_numbers(), kind="stable")
         expanded_cluster = expanded_cluster[sorted_indices]
 
         # Apply the expansion and cut to the current cluster if self_apply is True
@@ -337,35 +349,50 @@ class ClusterNeighbor:
             self.cluster_size = 0.
             return self.cluster_size
         positions = self.atoms.get_positions()
-        distances = pdist(positions)
-        self.cluster_size = np.max(distances)
+        # The two most distant atoms are corners of the convex hull, so only
+        # those need comparing. All pairs of a 100 Å particle need gigabytes.
+        if len(positions) > 16:
+            try:
+                positions = positions[ConvexHull(positions).vertices]
+            except QhullError:
+                pass  # Flat or linear clusters have no 3D hull.
+        self.cluster_size = float(np.max(pdist(positions)))
         return self.cluster_size
-    
-    def get_cluster_size_bounding_box(self):
-            """
-            Estimate the cluster size using the bounding box method.
 
-            Returns:
-            float: Approximate cluster size.
-            """
-            cellpar = cell_to_cellpar(self.atoms.get_cell())
-            max_dimension = max(cellpar[:3])
-            return max_dimension
+    def get_cluster_size_bounding_box(self):
+        """Estimate the cluster size as the longest edge of its bounding box.
+
+        Uses the atomic positions. The cell of a cut cluster still describes
+        the crystal it was cut from, not the particle.
+
+        Returns:
+        float: Approximate cluster size.
+        """
+        self._sync_atoms()
+        if len(self.atoms) == 0:
+            return 0.
+        return float(np.ptp(self.atoms.get_positions(), axis=0).max())
 
     def shrink_cluster_size(self, new_radius=None, center_atom_index=None, self_apply=False):
         """Shrink the cluster size by removing atoms outside a specified radius.
 
         Args:
-            new_radius (_type_, optional): _description_. Defaults to None.
-            center_atom_index (_type_, optional): _description_. Defaults to None.
-            self_apply (bool, optional): _description_. Defaults to False.
+            new_radius (float, optional): Radius to keep, in Ångströms, measured
+                from the center. Defaults to 0.1 Å less than half the cluster
+                size, which strips the outermost atoms.
+            center_atom_index (int, optional): Atom to center on. Defaults to
+                the center of mass.
+            self_apply (bool, optional): Replace the current cluster. Defaults to False.
 
         Returns:
             atoms: The shrunken cluster.
         """
         self._sync_atoms()
         if new_radius is None:
-            new_radius = self.cluster_size - 0.1
+            new_radius = self.get_cluster_size() / 2 - 0.1
+        new_radius = float(new_radius)
+        if not np.isfinite(new_radius) or new_radius < 0:
+            raise ValueError("new_radius must be finite and nonnegative")
         center = self.atoms[center_atom_index].position if center_atom_index is not None else self.center
         distances = np.linalg.norm(self.atoms.positions - center, axis=1)
         mask = distances <= new_radius
@@ -631,6 +658,7 @@ class ClusterNeighbor:
             fig.show()
             
         elif plot_engine == "plt":
+            import matplotlib.pyplot as plt
             plt.figure(figsize=(8,3))
             for key_i in self.pairs_group.keys():
                 plt.hist(self.pairs_group[key_i]['distance'], bins=80, alpha=0.3, edgecolor='white', label=key_i)
