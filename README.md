@@ -53,6 +53,10 @@ central atom when appropriate. `expand_to_sphere()` and `shrink_cluster_size()`
 return finite clusters with PBC disabled; use `boundary_mode="auto"` or
 `"cluster"` for these cut structures.
 
+`expand_to_sphere(target_diameter)` cuts a complete sphere for any cell shape,
+including hexagonal, monoclinic and primitive cells. The sphere is centred on
+the centre of mass of the smallest block of unit cells that covers the diameter.
+
 ## Defining radial shells
 
 The default groups sorted distances into shells wherever the adjacent distance
@@ -137,5 +141,7 @@ python -m unittest discover -s tests -v
 ```
 
 The tests cover finite and periodic coordination, shell membership, empty bins,
-cache invalidation, and backend agreement. Pymatgen-specific tests are skipped
+cache invalidation, and backend agreement. `tests/test_particle_size.py` checks
+size-dependent coordination numbers against closed-form values for fcc
+cuboctahedra (13 to 561 atoms) and checks that cut spheres are complete. Pymatgen-specific tests are skipped
 when that optional dependency is unavailable.
