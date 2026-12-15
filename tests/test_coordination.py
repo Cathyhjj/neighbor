@@ -119,6 +119,48 @@ class PeriodicCoordinationTests(unittest.TestCase):
         self.assertFalse(np.any(cluster.atoms.pbc))
 
 
+    def test_sphere_cut_from_oblique_cell_is_not_clipped(self):
+        def lattice_sites_in_sphere(atoms, center, radius):
+            big = atoms.repeat(30)
+            big.positions -= 15 * np.asarray(atoms.cell).sum(axis=0)
+            return np.sum(np.linalg.norm(big.positions - center, axis=1) <= radius)
+
+        for atoms, diameter in ((bulk("Mg", "hcp", a=3.21, c=5.21), 25),
+                                (read(ROOT / "structure_examples" / "PtO2.cif"), 30),
+                                (bulk("CeO2", "fluorite", a=5.41), 20)):
+            cluster = make_cluster(atoms)
+            sphere = cluster.expand_to_sphere(target_diameter=diameter)
+            reps = np.ceil(diameter / atoms.cell.lengths()).astype(int)
+            center = atoms.repeat(reps).get_center_of_mass()
+            self.assertEqual(len(sphere), lattice_sites_in_sphere(atoms, center, diameter / 2))
+
+    def test_sphere_cut_does_not_depend_on_the_coordinate_origin(self):
+        original_repeat = Atoms.repeat
+
+        def bounded_repeat(atoms, rep):
+            self.assertLess(np.prod(np.broadcast_to(rep, 3)), 100_000)
+            return original_repeat(atoms, rep)
+
+        for atoms, diameter in ((bulk("Mg", "hcp", a=3.21, c=5.21), 25),
+                                (bulk("Pt", "fcc", a=3.92, cubic=True), 15)):
+            expected = len(make_cluster(atoms.copy()).expand_to_sphere(target_diameter=diameter))
+            for shift in ((37.0, -23.0, 51.0), (1000.0, 1000.0, 1000.0), (-1000.0, -1000.0, -1000.0)):
+                moved = atoms.copy()
+                moved.positions += shift
+                with patch.object(Atoms, "repeat", bounded_repeat):
+                    sphere = make_cluster(moved).expand_to_sphere(target_diameter=diameter)
+                self.assertEqual(len(sphere), expected)
+
+    def test_sphere_cut_from_cubic_cell_is_unchanged(self):
+        atoms = bulk("Pt", "fcc", a=3.92, cubic=True)
+        sphere = make_cluster(atoms).expand_to_sphere(target_diameter=15)
+        block = atoms.repeat(4)
+        center = block.get_center_of_mass()
+        expected = block[np.linalg.norm(block.positions - center, axis=1) <= 7.5]
+        np.testing.assert_allclose(np.sort(sphere.positions, axis=0),
+                                   np.sort(expected.positions, axis=0))
+
+
 class ShellCoordinationTests(unittest.TestCase):
     def test_gap_group_membership_is_shared_by_all_statistics(self):
         atoms = Atoms("CuO5", positions=[[0, 0, 0], [2, 0, 0], [-2.009, 0, 0],
